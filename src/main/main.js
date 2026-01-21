@@ -5,6 +5,8 @@ const qrcode = require('qrcode');
 
 let mainWindow = null;
 let whatsappClient = null;
+let isSendingBulk = false;
+let shouldStopBulk = false;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -116,6 +118,104 @@ function initWhatsAppClient() {
     }
   });
 }
+
+function getRandomDelay(min, max) {
+  return Math.floor(Math.random() * (max - min + 1) + min) * 1000;
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+ipcMain.handle('send-bulk-messages', async (event, { phoneNumbers, message }) => {
+  if (!whatsappClient) {
+    return { success: false, error: 'WhatsApp client not initialized' };
+  }
+
+  if (isSendingBulk) {
+    return { success: false, error: 'Bulk sending already in progress' };
+  }
+
+  isSendingBulk = true;
+  shouldStopBulk = false;
+  const results = [];
+  const totalNumbers = phoneNumbers.length;
+
+  for (let i = 0; i < phoneNumbers.length; i++) {
+    if (shouldStopBulk) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('bulk-send-stopped');
+      }
+      break;
+    }
+
+    const phoneNumber = phoneNumbers[i].toString().trim();
+    if (!phoneNumber) continue;
+
+    const formattedNumber = phoneNumber.includes('@c.us') 
+      ? phoneNumber 
+      : `${phoneNumber.replace(/[^0-9]/g, '')}@c.us`;
+
+    try {
+      await whatsappClient.sendMessage(formattedNumber, message);
+      results.push({ phoneNumber, success: true });
+      
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('bulk-send-progress', {
+          current: i + 1,
+          total: totalNumbers,
+          phoneNumber,
+          success: true
+        });
+      }
+    } catch (err) {
+      console.error(`Failed to send message to ${phoneNumber}:`, err);
+      results.push({ phoneNumber, success: false, error: err.message });
+      
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('bulk-send-progress', {
+          current: i + 1,
+          total: totalNumbers,
+          phoneNumber,
+          success: false,
+          error: err.message
+        });
+      }
+    }
+
+    if (i < phoneNumbers.length - 1 && !shouldStopBulk) {
+      const delay = getRandomDelay(5, 10);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('bulk-send-waiting', {
+          delay: delay / 1000,
+          nextNumber: phoneNumbers[i + 1]
+        });
+      }
+      await sleep(delay);
+    }
+  }
+
+  isSendingBulk = false;
+  
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('bulk-send-complete', {
+      total: totalNumbers,
+      successful: results.filter(r => r.success).length,
+      failed: results.filter(r => !r.success).length
+    });
+  }
+
+  return { success: true, results };
+});
+
+ipcMain.handle('stop-bulk-send', async () => {
+  shouldStopBulk = true;
+  return { success: true };
+});
+
+ipcMain.handle('get-bulk-send-status', async () => {
+  return { isSending: isSendingBulk };
+});
 
 app.whenReady().then(() => {
   createWindow();
